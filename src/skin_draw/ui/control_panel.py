@@ -97,6 +97,17 @@ class ControlPanel(QFrame):
         self.recalibrate = QPushButton("重置滤波与基线")
         self.recalibrate.setEnabled(False)
         box.addWidget(self.recalibrate)
+        self.export_baseline = QPushButton("导出基线校准")
+        self.export_baseline.setEnabled(False)
+        self.export_baseline.setToolTip(
+            "把最近一次基线校准的逐点样本（每个有效点约 270 帧）导出为 CSV，"
+            "保存到 sensor_test/data/；同目录的 scripts/run_show_baseline.bat 可直接双击查看波形")
+        box.addWidget(self.export_baseline)
+        self.range_button = QPushButton("传感器量程…")
+        self.range_button.setToolTip(
+            "打开量程记录表：每个有效点的无接触最大值、全压最小值和量程。"
+            "数据在内存中累计，导出时写入 sensor_test/outputs/")
+        box.addWidget(self.range_button)
         self.direction = QPushButton("受压变小 ↓  · 点击切换")
         self.direction.setToolTip("默认响应 = 基线 − 当前 ADC；可切换为当前 ADC − 基线。")
         box.addWidget(self.direction)
@@ -160,8 +171,11 @@ class ControlPanel(QFrame):
         self.edit_collection_layout = QPushButton("调整采集布局")
         self.edit_collection_layout.setEnabled(False)
         box.addWidget(self.edit_collection_layout)
-        self.restore_collection_layout = QPushButton("调用本地采集布局")
-        self.restore_collection_layout.setToolTip("从本地重新读取上次保存的布局，恢复位置、方向和有效点位；无需重新预设。")
+        self.layout_version = QComboBox()
+        self.layout_version.setToolTip("选择要调用的历史布局版本；调用后会设为活动布局，下次启动沿用。")
+        box.addWidget(self.layout_version)
+        self.restore_collection_layout = QPushButton("调用所选布局")
+        self.restore_collection_layout.setToolTip("读取下拉框中选择的布局版本，恢复位置、方向和有效点位，并设为活动布局。")
         self.restore_collection_layout.setEnabled(False)
         box.addWidget(self.restore_collection_layout)
         self.collection_layout_status = label("尚未固定采集布局")
@@ -227,3 +241,16 @@ class ControlPanel(QFrame):
         box.addWidget(self.demo_panel)
         self.demo_panel.hide()
         box.addStretch(1)
+
+    def set_layout_versions(self, versions, selected=None):
+        """填充历史布局下拉框；selected 为当前活动版本。"""
+        versions = tuple(versions)
+        self.layout_version.blockSignals(True)
+        self.layout_version.clear()
+        self.layout_version.addItems(versions)
+        if selected:
+            index = self.layout_version.findText(selected)
+            if index >= 0:
+                self.layout_version.setCurrentIndex(index)
+        self.layout_version.blockSignals(False)
+        self.layout_version.setEnabled(bool(versions))

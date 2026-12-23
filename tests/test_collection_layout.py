@@ -12,6 +12,36 @@ from skin_draw.sensor_masks import SensorMasks
 from skin_draw.ui.main_window import MainWindow
 
 
+def test_store_lists_loads_and_activates_versions(tmp_path):
+    store = CollectionLayoutStore(tmp_path)
+    first = store.save([BlockLayout(7, 2, 3)], SensorMasks())
+    second = store.save([BlockLayout(7, 2, 3, rotation=90)], SensorMasks(), previous=first)
+    assert store.list_versions() == (first.layout_id, second.layout_id)
+    assert store.load_version(first.layout_id) == first
+    store.set_active(first.layout_id)
+    assert store.load() == first
+
+
+def test_ui_layout_selector_applies_previous_version(app, tmp_path):
+    masks_path = tmp_path / "sensor_masks.json"
+    store = CollectionLayoutStore(tmp_path / "collection_layouts")
+    first = store.save([BlockLayout(7, 2, 3)], SensorMasks())
+    second = store.save([BlockLayout(7, 2, 3, rotation=90)], SensorMasks(), previous=first)
+    window = MainWindow(mask_path=masks_path)
+    try:
+        assert window.collection_layout == second
+        assert window.controls.layout_version.count() == 2
+        index = window.controls.layout_version.findText(first.layout_id)
+        assert index >= 0
+        window.controls.layout_version.setCurrentIndex(index)
+        window.controls.restore_collection_layout.click()
+        assert window.collection_layout == first
+        assert store.load() == first
+        assert window.controls.layout_version.currentText() == first.layout_id
+    finally:
+        window.close()
+
+
 @pytest.mark.parametrize("rotation", [0, 90, 180, 270])
 @pytest.mark.parametrize("flip_x,flip_y", [(False, False), (True, False), (False, True), (True, True)])
 def test_every_orientation_roundtrips_all_adc_and_mask(rotation, flip_x, flip_y):

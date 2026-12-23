@@ -1,0 +1,34 @@
+{
+  "schema_version": "1.0",
+  "labels_id": "actions_v3",
+  "classes": [
+    {
+      "id": 0,
+      "name": "pat",
+      "display_name": "轻拍",
+      "definition": "轻拍机器人手臂或肩部后离开",
+      "contact_features": "短暂、局部接触"
+    },
+    {
+      "id": 1,
+      "name": "grasp",
+      "display_name": "握持",
+      "definition": "握住机器人的手或前臂，保持后松开",
+      "contact_features": "持续、局部接触"
+    },
+    {
+      "id": 2,
+      "name": "hug",
+      "display_name": "拥抱",
+      "definition": "双臂环抱机器人，保持后松开",
+      "contact_features": "多个区域的持续接触，取决于传感器覆盖"
+    },
+    {
+      "id": 3,
+      "name": "press",
+      "display_name": "推压",
+      "definition": "手掌贴住目标块持续前推，力由轻到重，不离开皮肤",
+      "contact_features": "单区域、持续、力度递增"
+    }
+  ]
+}

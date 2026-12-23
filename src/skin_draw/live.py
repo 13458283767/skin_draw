@@ -16,6 +16,8 @@ from .acquisition import Scan
 from .diagnostics import event
 from .models import Block, Frame
 from .preprocessing import BlockPreprocessor, DEFAULT_FPS, NORM_MODES
+from .range_monitor import RangeMonitor
+from .range_quality import load_range_quality
 from .reception_rate import ReceptionRate
 from .sensor_masks import SensorMasks
 
@@ -56,7 +58,7 @@ def _direction_name(direction) -> str:
 
 class LiveBuffer:
     def __init__(self, direction=-1, clock=perf_counter, *, calib_n=270, raw_adc=False, norm="B",
-                 filter_enabled=True):
+                 filter_enabled=True, range_quality=None):
         self.lock = Lock()
         self.clock = clock
         self.raw_adc = raw_adc
@@ -83,6 +85,11 @@ class LiveBuffer:
         # Optional raw-recording sink (block, receive_time). It runs on the serial
         # thread, before any filtering, and must therefore stay cheap and non-Qt.
         self.raw_sink = None
+        # 量程记录：只吃原始 ADC 与已固定基线，不做任何磁盘 I/O。
+        # 判据来自 configs/range_quality.json；每块覆盖过的 r_ref 单独记住，
+        # 重建预处理器（改掩码/尺寸）时不会默默回退到常量 600。
+        self.range_monitor = RangeMonitor.from_quality(range_quality or load_range_quality())
+        self.r_ref_overrides: dict[int, float] = {}
 
     def set_raw_sink(self, sink):
         """Attach/detach training recording; taking the lock serialises it with reception."""
@@ -101,11 +108,14 @@ class LiveBuffer:
         preprocessor = self.preprocessors.get(key)
         if preprocessor is None or preprocessor.shape != tuple(shape):
             fps = self._measured_fps(key)
+            override = self.r_ref_overrides.get(key)
             preprocessor = BlockPreprocessor(shape, self.sensor_masks.get(key, shape),
                                              norm=self.norm, direction=_direction_name(self.direction),
                                              calib_n=self.calib_n,
-                                             filter_enabled=self.filter_enabled)
+                                             filter_enabled=self.filter_enabled,
+                                             **({"r_ref": override} if override else {}))
             self.preprocessors[key] = preprocessor
+            self.range_monitor.configure(key, shape, preprocessor.valid)
             event(logger, logging.INFO, "皮肤块预处理已启动", block_id=key, shape=tuple(shape),
                   fps=round(fps, 1), baseline_mode="calib", norm=self.norm)
         return preprocessor
@@ -144,7 +154,11 @@ class LiveBuffer:
                 # large jumps and zeros. Never filter or subtract a baseline.
                 self.display_values[key] = block.values
                 return
-            self.display_values[key] = self._preprocessor(key, block.values.shape).update(block.values)
+            preprocessor = self._preprocessor(key, block.values.shape)
+            # 基线固定后才开始累计量程；用原始 ADC，不受 M3/归一化影响。
+            if preprocessor.ready:
+                self.range_monitor.observe(key, block.values, preprocessor.baselines)
+            self.display_values[key] = preprocessor.update(block.values)
 
     def set_sensor_masks(self, masks, changed_id=None, *, recalibrate=True):
         """Serialize mask changes with ingestion; reset only the edited block."""
@@ -158,13 +172,19 @@ class LiveBuffer:
                 block = self.blocks.get(key)
                 if block is None:
                     self.preprocessors.pop(key, None)
+                    self.range_monitor.discard(key)
                     continue
                 # Rebuild in place: the edited block must immediately report as
                 # not ready instead of disappearing from the aggregate state.
+                override = self.r_ref_overrides.get(key)
                 self.preprocessors[key] = BlockPreprocessor(
                     block.values.shape, self.sensor_masks.get(key, block.values.shape),
                     norm=self.norm, direction=_direction_name(self.direction),
-                    calib_n=self.calib_n, filter_enabled=self.filter_enabled)
+                    calib_n=self.calib_n, filter_enabled=self.filter_enabled,
+                    **({"r_ref": override} if override else {}))
+                # 掩码变化会重新标定，旧量程不可比，重建该块。
+                self.range_monitor.reset(key, record_undo=False)
+                self.range_monitor.configure(key, block.values.shape, self.preprocessors[key].valid)
             self.dirty = True
             if keys:
                 event(logger, logging.INFO, "更新有效点位，重新自动标定对应皮肤块", blocks=keys)
@@ -188,6 +208,8 @@ class LiveBuffer:
             for preprocessor in self.preprocessors.values():
                 # 用户主动重置：保留上一代基线，下次标定才能发现“重新贴附”
                 preprocessor.reset(keep_reference=True)
+            # 基线将重采，旧量程参考失效；不保留旧基线作为上限。
+            self.range_monitor.reset(keep_baseline=False, record_undo=False)
             self.display_values.clear()
             self.dirty = True
 
@@ -197,6 +219,8 @@ class LiveBuffer:
         with self.lock:
             self.direction = -1 if int(direction) < 0 else 1
             logger.info("切换受压方向 direction=%s", _direction_name(self.direction))
+            # 受压方向改变，Δ 的正负含义变化，量程记录清空。
+            self.range_monitor.reset(record_undo=False)
             for key, preprocessor in self.preprocessors.items():
                 preprocessor.set_direction(_direction_name(self.direction))
                 self.display_values[key] = preprocessor.recompose()
@@ -288,6 +312,86 @@ class LiveBuffer:
                     baselines[key] = np.array(matrix, dtype=float, copy=True)
                     counts.append(preprocessor.samples)
             return baselines, (min(counts) if counts else 0)
+
+    def baseline_export(self):
+        """Copy the latest calibration batch of every block for offline export.
+
+        Values stay in hardware row/col order, same as the stored baselines. Only
+        references are taken under the lock; CSV formatting runs on the caller.
+        """
+        with self.lock:
+            payload = {}
+            for key, preprocessor in sorted(self.preprocessors.items()):
+                if preprocessor.norm == "none":
+                    continue
+                points = preprocessor.baseline_export()
+                if points:
+                    payload[key] = points
+            return payload
+
+    def range_snapshot(self):
+        """量程记录快照；在锁内复制，GUI/导出线程不会与接收线程竞争。"""
+        with self.lock:
+            return self.range_monitor.snapshot()
+
+    def range_digest(self):
+        """每块的最大 Δ 与接触点数；用于判断“没压到”还是“没检测到”。"""
+        with self.lock:
+            return self.range_monitor.digest()
+
+    def range_reset(self, block_id=None):
+        with self.lock:
+            self.range_monitor.reset(block_id)
+
+    def range_reset_point(self, block_id, row, col):
+        with self.lock:
+            self.range_monitor.reset_point(block_id, row, col)
+
+    def range_reset_points(self, block_id, points):
+        """批量重置同一块内的多个点，返回实际重置的点数。"""
+        with self.lock:
+            return self.range_monitor.reset_points(block_id, points)
+
+    def range_set_confirmed(self, enabled):
+        with self.lock:
+            self.range_monitor.set_confirmed(enabled)
+
+    def range_restore_point(self, block_id, row, col, no_contact_max, press_min):
+        """旧表合并：只给尚未实测的点回填历史 U/L，返回是否写入。"""
+        with self.lock:
+            return self.range_monitor.restore_point(block_id, row, col,
+                                                     no_contact_max, press_min)
+
+    def range_set_locked(self, block_id, enabled):
+        """锁定/解锁一块：锁定后后续帧不再改变该块量程。"""
+        with self.lock:
+            self.range_monitor.set_locked(block_id, enabled)
+
+    def apply_range_r_ref(self, quantile=95., min_points=5):
+        """按块量程分位数覆盖归一化参考值 r_ref，返回 {块号: 新 r_ref}。
+
+        只在用户显式点击时调用。量程用多轮中位数，避免一次尖峰把整块的上限放大。
+        """
+        with self.lock:
+            applied = {}
+            for key, preprocessor in self.preprocessors.items():
+                if preprocessor.norm == "none":
+                    continue
+                value = self.range_monitor.block_reference(key, quantile, min_points)
+                if value is None:
+                    continue
+                preprocessor.set_r_ref(value)
+                self.r_ref_overrides[key] = float(value)
+                self.display_values[key] = preprocessor.recompose()
+                applied[key] = float(value)
+            if applied:
+                self.dirty = True
+            return applied
+
+    def range_undo_reset(self):
+        """撤销最近一次重置量程（只能退一步），返回被撤销操作的描述。"""
+        with self.lock:
+            return self.range_monitor.undo_reset()
 
     def recording_cadence(self, ids, policy):
         """冻结录制前近期接收间隔；陈旧、突发成批或不稳定参考不用于放宽阈值。"""

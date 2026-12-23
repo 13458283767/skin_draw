@@ -318,3 +318,97 @@ def test_raw_sink_receives_unprocessed_block_on_worker_thread():
     assert len(seen) == 1
     assert seen[0][0] is not None
     np.testing.assert_array_equal(seen[0][0].values, raw)
+
+
+def test_config_labels_drive_ui_selection_and_meta(app, tmp_path):
+    """改 configs/labels.json 后，界面动作列表、采集选择与 meta 动作标签都跟随。"""
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    labels = ActionLabels("actions_v4", (
+        ActionClass(0, "pat", "轻拍", "轻拍后离开", "短暂"),
+        ActionClass(4, "tap", "点按", "快速点按后离开", "极短暂"),
+    ))
+    (configs / "labels.json").write_text(json.dumps(labels.to_dict(), ensure_ascii=False),
+                                        encoding="utf-8")
+    raw = np.array([[2048, 2050, 2047], [2052, 2500, 4095]], dtype=np.uint16)
+    window = MainWindow(mask_path=configs / "sensor_masks.json", dataset_dir=tmp_path / "dataset")
+    try:
+        assert not window.labels_error
+        assert window.dataset_labels.labels_id == "actions_v4"
+        bar = window.collection_bar
+        texts = [bar.action.itemText(index) for index in range(bar.action.count())]
+        assert "点按（tap）" in texts
+        bar.action.setCurrentIndex(bar.action.findText("点按（tap）"))
+        assert window._selected_action().name == "tap"
+
+        window.present_frame(Frame((Block(7, raw),)))
+        window.save_collection_layout()
+        clock = FakeClock()
+        window.recorder.clock = clock
+        buffer = LiveBuffer(clock=clock, filter_enabled=False, calib_n=3)
+        window.worker = SimpleNamespace(buffer=buffer)
+        window.attach_recording_sink(buffer)
+        window.input_source = "hardware"
+        window._refresh_recording_availability()
+        for _ in range(3):
+            buffer.receive(Block(7, raw))
+        bar.subject.setCurrentText("student01")
+        bar.session.setCurrentText("session_20261120_01")
+        plan = window.start_recording()
+        assert plan.action.name == "tap" and plan.trial_id == "tap001"
+        complete_ui_baseline(window, buffer, raw, (7,))
+        buffer.receive(Block(7, raw))
+        clock.value += .01
+        buffer.receive(Block(7, raw))
+        result = window.finish_recording()
+        assert result.status == "complete"
+        wait_collection(app, window)
+        window._defer_boundaries()
+
+        meta = json.loads((plan.sample_dir / "meta.json").read_text(encoding="utf-8"))
+        assert meta["labels_id"] == "actions_v4"
+        assert meta["action"] == {"id": 4, "name": "tap", "display_name": "点按",
+                                  "definition": "快速点按后离开", "contact_features": "极短暂"}
+        snapshot = json.loads((tmp_path / "dataset" / "labels.json").read_text(encoding="utf-8"))
+        assert snapshot == labels.to_dict()
+        assert plan.sample_dir.name == "tap001"
+    finally:
+        window.worker = None
+        window.close()
+
+
+def test_invalid_config_labels_disable_collection(app, tmp_path):
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    (configs / "labels.json").write_text("{broken", encoding="utf-8")
+    window = MainWindow(mask_path=configs / "sensor_masks.json", dataset_dir=tmp_path / "dataset")
+    try:
+        assert window.labels_error.startswith("动作表配置无效")
+        assert not window.collection_bar.start.isEnabled()
+    finally:
+        window.close()
+
+
+def test_dataset_snapshot_rejects_different_labels_version(tmp_path):
+    store = DatasetStore(tmp_path / "dataset")
+    store.ensure_labels(ActionLabels("actions_v3", (ActionClass(0, "pat", "轻拍"),)))
+    changed = ActionLabels("actions_v4", (ActionClass(0, "pat", "轻拍"),))
+    with pytest.raises(ValueError, match="actions_v3.*actions_v4"):
+        store.ensure_labels(changed)
+
+
+def test_editing_config_requires_restart(app, tmp_path):
+    configs = tmp_path / "configs"
+    configs.mkdir()
+    path = configs / "labels.json"
+    path.write_text(json.dumps(ActionLabels("actions_v3", (ActionClass(0, "pat", "轻拍"),)).to_dict(),
+                               ensure_ascii=False), encoding="utf-8")
+    window = MainWindow(mask_path=configs / "sensor_masks.json", dataset_dir=tmp_path / "dataset")
+    try:
+        changed = ActionLabels("actions_v4", (ActionClass(0, "pat", "轻拍"),
+                                              ActionClass(4, "tap", "点按")))
+        path.write_text(json.dumps(changed.to_dict(), ensure_ascii=False), encoding="utf-8")
+        with pytest.raises(ValueError, match="动作表已修改"):
+            window.start_recording()
+    finally:
+        window.close()

@@ -1,0 +1,5 @@
+@echo off
+rem Double-click launcher: always use the project virtualenv, keep errors visible.
+cd /d "%~dp0..\.."
+".venv\Scripts\python.exe" "sensor_test\scripts\show_baseline.py" %*
+if errorlevel 1 pause

@@ -160,6 +160,15 @@ def default_labels() -> ActionLabels:
     return ActionLabels("actions_v3", tuple(ActionClass(*item) for item in DEFAULT_LABELS))
 
 
+def load_labels_config(path) -> ActionLabels:
+    """读取 configs/labels.json；损坏或格式错误时不允许静默回退。"""
+    path = Path(path)
+    try:
+        return ActionLabels.from_dict(read_json(path))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"动作表配置无效：{path}（{error}）") from error
+
+
 @dataclass(frozen=True)
 class CalibrationSnapshot:
     """One static baseline snapshot referenced by the sample's calibration_id.
@@ -946,7 +955,9 @@ class DatasetStore:
         if self.labels_path.exists():
             existing = ActionLabels.from_dict(read_json(self.labels_path))
             if existing.to_dict() != labels.to_dict():
-                raise ValueError("数据集内已有不同的 labels.json，请另建数据集目录")
+                raise ValueError(
+                    f"数据集内已有 {existing.labels_id} 的动作表，与当前 {labels.labels_id} 不同；"
+                    "请新建数据集目录")
             return existing
         atomic_write_json(self.labels_path, labels.to_dict())
         return labels

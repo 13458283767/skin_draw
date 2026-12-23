@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (QDialog, QFileDialog, QFrame, QHBoxLayout, QInput
                                QMessageBox, QPushButton, QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 from ..colors import ColorScale
+from ..baseline_export import default_export_dir, write_baseline_csv
 from ..acquisition import Scan
 from ..models import Frame
 from ..mapping import BlockOrientation
@@ -26,13 +27,19 @@ from ..collection_baseline import load_trial_baseline_policy
 from ..collection_layout import CollectionLayoutStore
 from ..collection_quality import LEVELS, QUALITY_NAMES, load_quality_policy
 from ..collection_waveform import LiveWaveform, load_waveform
+from ..range_export import (default_range_data_dir, default_range_output_dir,
+                            new_range_table_path, display_mapping_from_specs,
+                            invert_mapping, read_range_rows, update_range_file,
+                            write_range_report, write_range_table)
+from ..range_quality import load_range_quality
 from ..dataset import (MAX_ADC_COLUMNS, CalibrationSnapshot, DatasetStore, RawSampleRecorder,
-                       RecordingPlan, default_labels, layout_adc_columns)
+                       RecordingPlan, default_labels, layout_adc_columns, load_labels_config)
 from ..transport import available_ports
 from ..simulator import demo_specs, generate_frame
 from .control_panel import ControlPanel, label
 from .collection_bar import CollectionBar
 from .collection_waveform import CollectionWaveform
+from .range_panel import RangePanel
 from .heatmap_view import HeatmapView, SensorReading
 from .serial_worker import SerialWorker
 from .reception_rate_bar import ReceptionRateBar
@@ -61,7 +68,7 @@ def _default_session_id() -> str:
 
 class MainWindow(QMainWindow):
     def __init__(self, demo: bool = False, *, mask_path=None, raw_adc=False, collection_layout_dir=None,
-                 dataset_dir=None):
+                 dataset_dir=None, labels_path=None):
         super().__init__()
         self.raw_adc = raw_adc
         self.mask_path = Path(mask_path) if mask_path is not None else default_mask_path()
@@ -88,13 +95,25 @@ class MainWindow(QMainWindow):
         # folder nor any sample is created until the first recording starts.
         self.dataset_store = DatasetStore(Path(dataset_dir) if dataset_dir is not None
                                           else default_dataset_root())
+        # 动作表编辑入口是 configs/labels.json；数据集内 labels.json 只是首次采集时的快照。
+        self.labels_path = (Path(labels_path) if labels_path is not None
+                            else self.mask_path.parent / "labels.json")
         self.dataset_labels = default_labels()
+        self.labels_source = "内置默认值"
         self.labels_error = ""
         try:
-            self.dataset_labels = self.dataset_store.load_labels()
+            if self.labels_path.exists():
+                self.dataset_labels = load_labels_config(self.labels_path)
+                self.labels_source = str(self.labels_path)
+            elif self.dataset_store.labels_path.exists():
+                self.dataset_labels = self.dataset_store.load_labels()
+                self.labels_source = str(self.dataset_store.labels_path)
+            event(logger, logging.INFO, "动作表已加载", source=self.labels_source,
+                  labels_id=self.dataset_labels.labels_id,
+                  actions=[item.name for item in self.dataset_labels.classes])
         except (OSError, ValueError) as error:
             self.labels_error = str(error)
-            logger.exception("动作类别表加载失败：%s", self.dataset_store.labels_path)
+            logger.exception("动作类别表加载失败：%s", self.labels_path)
         self.recorder = RawSampleRecorder()
         self.recording_plan: RecordingPlan | None = None
         self.last_sample = None
@@ -126,6 +145,15 @@ class MainWindow(QMainWindow):
         self.live_missing_counts = None
         self.pending_live_info = None
         self.live_info_state = None
+        self._range_saved_revision = -1
+        self._range_file_path = None
+        self._range_file_key = None
+        # 合并过旧表后，导出量程就覆写这张表，不再新建报告；没合并过才新建。
+        self._range_merge_target = None
+        # 量程判据（按压事件/平台/轮次/覆盖度），由 configs/range_quality.json 提供。
+        self.range_quality = load_range_quality()
+        # “一直没检测到接触”只记一次日志，避免每 30 秒刷一行。
+        self._range_gap_logged = False
         self.unit = "ADC"
         root = QWidget()
         self.setCentralWidget(root)
@@ -152,6 +180,24 @@ class MainWindow(QMainWindow):
         self.collection_bar = CollectionBar()
         self.collection_bar.set_actions(self.dataset_labels.classes)
         outer.addWidget(self.collection_bar)
+        # 量程面板放在独立窗口里，避免改变主界面几何尺寸；只在可见时刷新。
+        self.range_panel = RangePanel()
+        self.range_panel.setChecked(True)
+        self.range_panel.export_requested.connect(self._export_range)
+        self.range_panel.merge_requested.connect(self._merge_range_table)
+        self.range_panel.lock_requested.connect(self._toggle_range_lock)
+        self.range_panel.r_ref_requested.connect(self._apply_range_r_ref)
+        self.range_panel.undo_requested.connect(self._undo_range_reset)
+        self.range_panel.reset_points_requested.connect(self._reset_range_points)
+        self.range_panel.reset_block_requested.connect(self._reset_range_block)
+        self.range_panel.reset_all_requested.connect(self._reset_range)
+        self.range_panel.test_toggled.connect(self._toggle_range_test)
+        self.range_dialog = QDialog(self)
+        self.range_dialog.setWindowTitle("传感器量程")
+        range_layout = QVBoxLayout(self.range_dialog)
+        range_layout.setContentsMargins(8, 8, 8, 8)
+        range_layout.addWidget(self.range_panel)
+        self.range_dialog.resize(960, 520)
         body = QHBoxLayout()
         body.setSpacing(16)
         self.controls = ControlPanel(raw_adc=raw_adc)
@@ -229,7 +275,13 @@ class MainWindow(QMainWindow):
         self.collection_job_timer = QTimer(self)
         self.collection_job_timer.setInterval(40)
         self.collection_job_timer.timeout.connect(self._poll_collection_job)
+        # 量程工作表 30 秒自动落盘一次；只在有变化时写，接收线程不碰磁盘。
+        self.range_save_timer = QTimer(self)
+        self.range_save_timer.setInterval(30000)
+        self.range_save_timer.timeout.connect(self._autosave_range)
+        self.range_save_timer.start()
         self._connect_controls()
+        self._refresh_layout_versions()
         self._init_recording_identity()
         self.heatmap.set_show_values(self.controls.show_values.isChecked())
         self._refresh_ports()
@@ -263,6 +315,9 @@ class MainWindow(QMainWindow):
         controls.refresh_ports.clicked.connect(self._refresh_ports)
         controls.connect_button.clicked.connect(self._connect_hardware)
         controls.recalibrate.clicked.connect(self._recalibrate)
+        controls.export_baseline.clicked.connect(self._export_baseline)
+        controls.range_button.clicked.connect(self._show_range_dialog)
+        controls.range_button.setEnabled(not self.raw_adc)
         controls.filter_toggle.toggled.connect(self._filter_changed)
         controls.direction.clicked.connect(self._toggle_direction)
         controls.normalize.toggled.connect(self._norm_changed)
@@ -357,6 +412,12 @@ class MainWindow(QMainWindow):
                        self.controls.reset_orientation):
             widget.setEnabled(enabled and not self.collection_locked and not self._recording_active())
         self._update_collection_status()
+
+    def _refresh_layout_versions(self):
+        """把本地所有 skin_layout_vN 填进下拉框，并选中当前活动版本。"""
+        versions = self.collection_store.list_versions()
+        selected = self.collection_layout.layout_id if self.collection_layout else None
+        self.controls.set_layout_versions(versions, selected)
 
     def _update_collection_status(self):
         specs = self.heatmap.layout_specs
@@ -638,6 +699,14 @@ class MainWindow(QMainWindow):
             raise ValueError("请先确认上一条接触起止，或点击暂不标注")
         if self.labels_error:
             raise ValueError(f"动作类别表不可用：{self.labels_error}")
+        # 动作表只在启动时加载；配置被改过就必须重启，避免用旧列表继续采集。
+        if self.labels_path.exists():
+            try:
+                current = load_labels_config(self.labels_path)
+            except (OSError, ValueError) as error:
+                raise ValueError(f"动作表配置已变化但无效：{error}") from error
+            if current.to_dict() != self.dataset_labels.to_dict():
+                raise ValueError("动作表已修改，请重启软件后再采集")
         if self.worker is None or self.input_source != "hardware":
             raise ValueError("请先连接实际皮肤；模拟数据不能保存为训练样本")
         layout = self.collection_layout
@@ -1002,10 +1071,13 @@ class MainWindow(QMainWindow):
         saved = self.collection_store.save(specs, self.sensor_masks, previous=self.collection_layout,
                                           placement_mode=self.heatmap.placement_mode)
         self.collection_layout = saved
+        self._refresh_layout_versions()
         self.collection_locked = True
         self._apply_collection_view()
         self._layout_changed()
         self._refresh_recording_availability()
+        if self.range_dialog.isVisible():
+            self._refresh_range_panel()
         event(logger, logging.INFO, "采集布局已保存并固定", layout_id=saved.layout_id,
               block_ids=list(saved.by_id), path=str(self.collection_store.directory))
         return saved
@@ -1028,9 +1100,16 @@ class MainWindow(QMainWindow):
     def _restore_collection_layout(self):
         if self._recording_active() or self.input_source == "demo":
             return
-        # Re-read disk, including any newer version saved since this window started.
+        # 下拉框明确选了其他版本就加载它；否则重新读取 active.json（兼容旧行为）。
+        selected = self.controls.layout_version.currentText().strip()
+        current = self.collection_layout.layout_id if self.collection_layout else None
         try:
-            loaded = self.collection_store.load()
+            if selected and selected != current:
+                loaded = self.collection_store.load_version(selected)
+            else:
+                loaded = self.collection_store.load()
+                if loaded is None and selected:
+                    loaded = self.collection_store.load_version(selected)
             if loaded is None:
                 raise ValueError("本地还没有采集布局，请先调整并保存")
             if self.mask_load_error:
@@ -1042,6 +1121,8 @@ class MainWindow(QMainWindow):
                                       np.asarray(block.raw_valid_mask))
             }
             updated.save(self.mask_path)
+            # 调用后把该版本设为活动布局，下次启动继续使用它。
+            self.collection_store.set_active(loaded.layout_id)
         except (OSError, ValueError) as error:
             QMessageBox.warning(self, "采集布局未恢复", str(error))
             return
@@ -1067,7 +1148,13 @@ class MainWindow(QMainWindow):
         frame = self.current_frame if self.current_frame is not None else Frame(())
         self._display_frame(frame, self.display_values)
         self._layout_changed()
+        self._refresh_layout_versions()
         self._refresh_recording_availability()
+        self._update_collection_status()
+        if self.range_dialog.isVisible():
+            self._refresh_range_panel()
+        event(logger, logging.INFO, "调用采集布局", layout_id=loaded.layout_id,
+              changed_blocks=sorted(changed_ids))
 
     def _apply_collection_view(self):
         layout = self.collection_layout
@@ -1402,6 +1489,7 @@ class MainWindow(QMainWindow):
         self.controls.demo_panel.setVisible(enabled)
         self.controls.filter_toggle.setEnabled(not enabled and not self.raw_adc)
         self.controls.recalibrate.setEnabled(False)
+        self.controls.export_baseline.setEnabled(False)
         self.preprocess = None
         self.live_blocks.clear()
         self.live_missing_counts = None
@@ -1476,6 +1564,10 @@ class MainWindow(QMainWindow):
         self.controls.calibration_details.hide()
         self.source_badge.setText("连接并检测硬件")
         self._display_frame(Frame(()), {})
+        # 新连接从空量程开始，工作表按布局/场次重新创建。
+        self._range_file_path = None
+        self._range_file_key = None
+        self._range_saved_revision = -1
         self.worker = SerialWorker(port, self, mode=self.controls.receive_mode.currentData(),
                                    direction=direction,
                                    protocol=self.controls.protocol.currentData(),
@@ -1598,6 +1690,8 @@ class MainWindow(QMainWindow):
             self.pending_live_info = None
             self._update_live_info(scan, snapshot)
             self._refresh_statistics()
+        if self.range_dialog.isVisible():
+            self._refresh_range_panel()
 
     def _update_live_info(self, scan, snapshot):
         state = snapshot.preprocess if snapshot is not None else None
@@ -1623,6 +1717,7 @@ class MainWindow(QMainWindow):
                 self.controls.calibration_details.setToolTip("标定完成后基线固定；需重新校准时，松开所有皮肤块并点击“重置滤波与基线”")
                 self.controls.calibration_details.setVisible(True)
             self.controls.recalibrate.setEnabled(True)
+            self.controls.export_baseline.setEnabled(True)
             if state.baseline_issue:
                 self.source_badge.setText("标定未通过 · 见左侧提示")
             else:
@@ -1681,6 +1776,7 @@ class MainWindow(QMainWindow):
                        self.controls.receive_mode, self.controls.protocol, self.controls.baudrate):
             widget.setEnabled(True)
         self.controls.recalibrate.setEnabled(False)
+        self.controls.export_baseline.setEnabled(False)
         if not self.raw_adc:
             self.controls.normalize.setEnabled(False)
             self.controls.norm_mode.setEnabled(False)
@@ -1710,6 +1806,328 @@ class MainWindow(QMainWindow):
         self.source_badge.setText("自动标定 0%")
         if self.current_frame:
             self._display_frame(self.current_frame, {})
+
+    def _export_baseline(self):
+        """Write the retained calibration batches to sensor_test/data/."""
+        if self.raw_adc or self.worker is None:
+            self.collection_bar.set_status("原始 ADC 模式或未连接，没有可导出的基线", "warn")
+            return
+        payload = self.worker.buffer.baseline_export()
+        if not payload:
+            self.collection_bar.set_status(
+                "还没有可导出的基线样本；请保持无接触完成一次基线校准", "warn")
+            return
+        path = default_export_dir() / f"baseline_{datetime.now():%Y%m%d-%H%M%S}.csv"
+        try:
+            rows = write_baseline_csv(path, payload)
+        except OSError as error:
+            logger.exception("导出基线校准失败")
+            self.collection_bar.set_status(f"导出基线失败：{error}", "error")
+            return
+        self.collection_bar.set_status(
+            f"基线已导出：{path.name}（{len(payload)} 块 / {rows} 行）· 双击 scripts/run_show_baseline.bat 查看", "ok")
+        event(logger, logging.INFO, "导出基线校准", path=str(path),
+              blocks=len(payload), rows=rows)
+
+    def _range_snapshot(self):
+        if self.raw_adc or self.worker is None:
+            return None
+        return self.worker.buffer.range_snapshot()
+
+    def _show_range_dialog(self):
+        if self.raw_adc:
+            return
+        self._refresh_range_panel()
+        self.range_dialog.show()
+        self.range_dialog.raise_()
+        self.range_dialog.activateWindow()
+
+    def _range_for_layout(self, snapshot):
+        """只保留当前画布包含的块；画布为空时保留全部已连接块。"""
+        specs = self.heatmap.layout_specs
+        if not specs:
+            return snapshot
+        allowed = {spec.block_id for spec in specs}
+        cells = tuple(cell for cell in snapshot.cells if cell.block_id in allowed)
+        return replace(snapshot, cells=cells)
+
+    def _refresh_range_panel(self):
+        """把锁内快照和显示坐标映射推给面板；只在面板展开时调用。"""
+        snapshot = self._range_snapshot()
+        if snapshot is None:
+            self.range_panel.set_status("原始 ADC 模式或未连接，不记录量程")
+            return
+        snapshot = self._range_for_layout(snapshot)
+        self.range_panel.update_snapshot(snapshot, display_mapping_from_specs(self.heatmap.layout_specs))
+
+    def _export_range(self):
+        snapshot = self._range_snapshot()
+        if snapshot is None:
+            self.range_panel.set_status("未连接，无法导出量程")
+            return
+        snapshot = self._range_for_layout(snapshot)
+        if not any(cell.rest_frames or cell.press_frames for cell in snapshot.cells):
+            self.range_panel.set_status("还没有量程数据；请保持无接触并按压传感器")
+            return
+        mapping = display_mapping_from_specs(self.heatmap.layout_specs)
+        coordinates = "display" if mapping else "raw"
+        extra = {
+            "layout_id": self.collection_layout.layout_id if self.collection_layout else None,
+            "subject_id": self.collection_bar.subject.currentText().strip(),
+            "session_id": self.collection_bar.session.currentText().strip(),
+        }
+        if self._range_merge_target is not None:
+            # 这张表是合并来的，导出就更新它本身，不另建一张新表。
+            try:
+                csv_path, json_path = update_range_file(
+                    snapshot, mapping, self._range_merge_target,
+                    coordinates=coordinates, extra=extra)
+            except OSError as error:
+                logger.exception("更新量程旧表失败")
+                self.range_panel.set_status(f"更新旧表失败：{error}")
+                return
+            self._range_saved_revision = snapshot.revision
+            self.range_panel.set_status(
+                f"已更新旧表：{csv_path.name}（{len(snapshot.cells)} 点）")
+            self.collection_bar.set_status(f"量程已更新：{csv_path.name}", "ok")
+            event(logger, logging.INFO, "更新量程旧表", csv=str(csv_path),
+                  json=str(json_path) if json_path else None,
+                  cells=len(snapshot.cells), confirmed=snapshot.confirmed)
+            return
+        try:
+            csv_path, json_path = write_range_report(
+                snapshot, mapping, output_dir=default_range_output_dir(),
+                coordinates=coordinates, extra=extra)
+        except OSError as error:
+            logger.exception("导出量程失败")
+            self.range_panel.set_status(f"导出量程失败：{error}")
+            return
+        self._range_saved_revision = snapshot.revision
+        self.range_panel.set_status(f"量程已导出：{csv_path.name}（{len(snapshot.cells)} 点）")
+        self.collection_bar.set_status(f"量程已导出：{csv_path.name}", "ok")
+        event(logger, logging.INFO, "导出量程记录", csv=str(csv_path), json=str(json_path),
+              cells=len(snapshot.cells), confirmed=snapshot.confirmed)
+
+    def _merge_range_table(self):
+        """把旧量程 CSV 里本次没测到的点补进来；已实测的点保持不动。"""
+        if self.worker is None or self.raw_adc:
+            self.range_panel.set_status("未连接，无法合并旧表")
+            return
+        path, _ = QFileDialog.getOpenFileName(
+            self, "合并旧量程表", str(default_range_data_dir()),
+            "量程 CSV (*.csv);;所有文件 (*)")
+        if not path:
+            return
+        try:
+            rows = read_range_rows(path)
+        except OSError as error:
+            logger.exception("读取旧量程表失败")
+            self.range_panel.set_status(f"读取旧表失败：{error}")
+            return
+        # 旧表行列为显示坐标，回填前必须换回硬件原始行列。
+        inverted = invert_mapping(display_mapping_from_specs(self.heatmap.layout_specs))
+        filled = kept = skipped = 0
+        for (block_id, row, col), values in rows.items():
+            raw_row, raw_col = inverted.get(block_id, {}).get((row, col), (row, col))
+            u, l = values["no_contact_max"], values["press_min"]
+            if u is None or l is None:
+                skipped += 1  # 旧表也只有无接触最大值，没有可回填的量程
+                continue
+            if self.worker.buffer.range_restore_point(block_id, raw_row, raw_col, u, l):
+                filled += 1
+            else:
+                kept += 1  # 本次已有实测值，或该点不在当前布局/掩码内
+        adopted = self._adopt_range_table(Path(path))
+        # 记下合并结果的归属文件：之后“导出量程”只更新它，不再新建新表。
+        self._range_merge_target = adopted or Path(path)
+        self._range_saved_revision = -1  # 让下一次自动保存把回填值写进工作表
+        self._refresh_range_panel()
+        self._autosave_range()
+        suffix = f" · 工作表已接替为 {adopted.name}" if adopted is not None else ""
+        self.range_panel.set_status(
+            f"已合并 {Path(path).name}：回填 {filled} 点 · 保留本次实测 {kept} 点 · "
+            f"旧表无 L 跳过 {skipped} 点{suffix} · 导出将更新此表")
+        event(logger, logging.INFO, "合并旧量程表", path=str(path), filled=filled,
+              kept=kept, skipped=skipped, target=str(self._range_merge_target))
+
+    def _range_identity(self):
+        """工作表身份：布局 + 场次；工作表路径和合并接替都用它。"""
+        layout_id = self.collection_layout.layout_id if self.collection_layout else None
+        session_id = self.collection_bar.session.currentText().strip() or None
+        return layout_id, session_id
+
+    def _adopt_range_table(self, source):
+        """合并后让旧表直接当工作表：原地改名成新时间戳并覆盖，不再存第二份。
+
+        仅对 `sensor_test/data/ranges/` 里的工作表生效；导出报告在 outputs/ 下，
+        不能动，仍按普通合并处理（合并结果写到当前工作表）。
+        """
+        layout_id, session_id = self._range_identity()
+        target = new_range_table_path(layout_id, session_id)
+        if source.parent != target.parent or not source.exists():
+            return None
+        previous = self._range_file_path
+        try:
+            source.replace(target)  # 同目录改名：旧表名字消失，不复制内容
+        except OSError:
+            logger.exception("旧表接替工作表失败，继续写当前工作表")
+            return None
+        # 上一份工作表的内容已包含在合并结果里，删掉它才不会“一份数据两个文件”。
+        if previous is not None and previous != target and previous.parent == target.parent:
+            previous.unlink(missing_ok=True)
+        self._range_file_path = target
+        self._range_file_key = (layout_id, session_id)
+        return target
+
+    def _toggle_range_lock(self, block_id, active):
+        """锁定/解锁一块：锁定后后续帧不再改变它的量程（防误触）。"""
+        if self.worker is None or self.raw_adc:
+            self.range_panel.set_status("未连接，无法锁定量程")
+            return
+        self.worker.buffer.range_set_locked(int(block_id), bool(active))
+        self._range_saved_revision = -1  # 锁状态要落盘（JSON 里的 locked）
+        self._refresh_range_panel()
+        self.range_panel.set_status(
+            f"BLOCK {int(block_id):02d} 已锁定：后续帧不再改变量程" if active
+            else f"BLOCK {int(block_id):02d} 已解锁：可继续采集")
+        event(logger, logging.INFO, "量程块锁定", block_id=int(block_id), locked=bool(active))
+
+    def _apply_range_r_ref(self):
+        """按块量程 P95 覆盖归一化参考值；只响应显式点击，不在采集时自动改。
+
+        量程精度不够时自动缩放会把误差直接带进归一化，所以这里必须由操作员确认，
+        并且要先把 r_ref_mode 改成 block_p95——默认 fixed 保持历史样本可比。
+        """
+        if self.worker is None or self.raw_adc:
+            self.range_panel.set_status("未连接，无法按量程设置 r_ref")
+            return
+        if not self.range_quality.uses_block_reference:
+            self.range_panel.set_status(
+                "当前 r_ref_mode=fixed，量程不参与归一化；"
+                "请先把 configs/range_quality.json 的 r_ref_mode 改为 block_p95")
+            return
+        applied = self.worker.buffer.apply_range_r_ref(
+            self.range_quality.r_ref_quantile, self.range_quality.r_ref_min_points)
+        if not applied:
+            self.range_panel.set_status(
+                f"量程数据不足（每块至少 {self.range_quality.r_ref_min_points} 点），无法设置 r_ref")
+            return
+        detail = " · ".join(f"BLOCK {key:02d} {value:.0f}"
+                            for key, value in sorted(applied.items()))
+        self.range_panel.set_status(
+            f"已按量程 P{self.range_quality.r_ref_quantile:g} 设置 r_ref：{detail}")
+        event(logger, logging.INFO, "按量程设置 r_ref", blocks=len(applied),
+              quantile=self.range_quality.r_ref_quantile, values=applied)
+        self._refresh_range_panel()
+
+    def _undo_range_reset(self):
+        """撤销上一次“重置量程”（只能退一步），防误触。"""
+        if self.worker is None or self.raw_adc:
+            self.range_panel.set_status("未连接，无法撤销重置")
+            return
+        label = self.worker.buffer.range_undo_reset()
+        if not label:
+            self.range_panel.set_status("没有可撤销的重置")
+            return
+        self._range_saved_revision = -1
+        self._refresh_range_panel()
+        self._autosave_range()
+        self.range_panel.set_status(f"已撤销：{label}，量程已恢复")
+        event(logger, logging.INFO, "撤销重置量程", label=label)
+
+    def _reset_range_points(self, block_id, points):
+        """批量重置同一块内选中的多个点；整批只记一次撤销。"""
+        if self.worker is None or self.raw_adc:
+            return
+        count = self.worker.buffer.range_reset_points(int(block_id), points)
+        if not count:
+            self.range_panel.set_status("选中的点不在当前块的有效点位内，未重置")
+            return
+        self._range_saved_revision = -1
+        self._refresh_range_panel()
+        locked = self.range_panel.is_block_locked()
+        self.range_panel.set_status(
+            f"已重置 BLOCK {int(block_id):02d} 的 {count} 个点"
+            + ("；该块仍处于锁定，需先解锁才能重新采集" if locked else ""))
+        event(logger, logging.INFO, "重置量程点", block_id=int(block_id), count=count,
+              points=[list(point) for point in points])
+
+    def _reset_range_block(self, block_id):
+        if self.worker is None or self.raw_adc:
+            return
+        self.worker.buffer.range_reset(block_id)
+        self._range_saved_revision = -1
+        self._refresh_range_panel()
+        self.range_panel.set_status(
+            f"已重置 BLOCK {block_id:02d} 的整块记录"
+            + ("；该块仍处于锁定，需先解锁才能重新采集"
+               if self.range_panel.is_block_locked() else ""))
+        event(logger, logging.INFO, "重置量程块", block_id=block_id)
+
+    def _reset_range(self):
+        if self.worker is None or self.raw_adc:
+            return
+        self.worker.buffer.range_reset()
+        self._range_merge_target = None  # 全部清空后不再覆写旧表
+        self._range_saved_revision = -1
+        self._refresh_range_panel()
+        locked = self.range_panel.is_block_locked()
+        self.range_panel.set_status("全部量程记录已重置，等待新的无接触/按压帧"
+                                   + ("；已锁定的块需先解锁才会重新记录" if locked else ""))
+        event(logger, logging.INFO, "重置全部量程记录", locked=locked)
+
+    def _toggle_range_test(self, active):
+        if self.worker is None or self.raw_adc:
+            self.range_panel.set_status("未连接，无法开始量程测试")
+            return
+        self.worker.buffer.range_set_confirmed(bool(active))
+        self._refresh_range_panel()
+        self.range_panel.set_status("量程测试进行中：请逐块按压到最大后松开" if active
+                                   else "量程测试已结束")
+        event(logger, logging.INFO, "量程测试模式", active=bool(active))
+
+    def _log_range_contact_gap(self):
+        """没测到接触时写一条诊断：最大 Δ 决定是“没压到”还是“判定滤掉了”。"""
+        if self.worker is None or self.raw_adc:
+            return
+        digest = self.worker.buffer.range_digest()
+        if not digest:
+            return
+        if any(item["contact_points"] for item in digest.values()):
+            self._range_gap_logged = False
+            return
+        if self._range_gap_logged:
+            return
+        self._range_gap_logged = True
+        peak = max(item["max_delta"] for item in digest.values())
+        event(logger, logging.WARNING, "量程尚未检测到接触",
+              max_delta=round(peak, 1), onset_counts=self.range_quality.onset_counts,
+              blocks=len(digest),
+              hint="最大Δ 低于判据说明 ADC 没动（没贴上/没压到）；"
+                   "若远超判据却仍是 0 点，请检查受压方向")
+
+    def _autosave_range(self):
+        """按当前布局/场次写工作表；无变化/未连接/原始 ADC 模式直接跳过。"""
+        if self.raw_adc or self.worker is None:
+            return
+        snapshot = self._range_for_layout(self.worker.buffer.range_snapshot())
+        self._log_range_contact_gap()
+        layout_id, session_id = self._range_identity()
+        key = (layout_id, session_id)
+        if self._range_file_path is None or key != self._range_file_key:
+            self._range_file_path = new_range_table_path(layout_id, session_id)
+            self._range_file_key = key
+            self._range_saved_revision = -1
+        if snapshot.revision == self._range_saved_revision:
+            return
+        try:
+            path = write_range_table(snapshot, display_mapping_from_specs(self.heatmap.layout_specs),
+                                     self._range_file_path)
+        except OSError:
+            logger.exception("量程工作表自动保存失败")
+            return
+        self._range_saved_revision = snapshot.revision
+        event(logger, logging.DEBUG, "量程工作表已自动保存", path=str(path))
 
     def _toggle_direction(self):
         if self.raw_adc:

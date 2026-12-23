@@ -9,11 +9,16 @@
 
 from dataclasses import asdict, dataclass
 import json
+import logging
 import math
 from pathlib import Path
 
 import numpy as np
 
+from .diagnostics import event
+
+
+logger = logging.getLogger(__name__)
 
 ACTIVATION_VERSION = "contact_activation_v1"
 
@@ -65,14 +70,23 @@ def load_activation_policy(path) -> ActivationPolicy:
     """每次开始前读取一次；缺少配置用默认值，坏配置不能悄悄回退。"""
     path = Path(path)
     if not path.exists():
-        return ActivationPolicy()
+        policy = ActivationPolicy()
+        # 缺文件不会报错，日志留下“用的是默认值”，否则口径变化无从追溯。
+        event(logger, logging.INFO, "接触判定配置缺失，使用默认值", path=str(path),
+              threshold_counts=policy.threshold_counts, onset_counts=policy.onset_counts,
+              edge_counts=policy.edge_counts)
+        return policy
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if "multi_region_actions" in data:
             data["multi_region_actions"] = tuple(data["multi_region_actions"])
-        return ActivationPolicy(**data)
+        policy = ActivationPolicy(**data)
     except (TypeError, ValueError) as error:
         raise ValueError(f"接触判定配置无效：{error}") from error
+    event(logger, logging.INFO, "接触判定配置已加载", path=str(path),
+          threshold_counts=policy.threshold_counts, onset_counts=policy.onset_counts,
+          edge_counts=policy.edge_counts, edge_pad_s=policy.edge_pad_s)
+    return policy
 
 
 class ActivationTracker:

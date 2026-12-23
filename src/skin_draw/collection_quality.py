@@ -2,9 +2,14 @@
 
 from dataclasses import asdict, dataclass
 import json
+import logging
 import math
 from pathlib import Path
 
+from .diagnostics import event
+
+
+logger = logging.getLogger(__name__)
 
 QUALITY_VERSION = "receive_integrity_v1"
 LEVELS = {"pass": 0, "warn": 1, "fail": 2}
@@ -41,11 +46,19 @@ def load_quality_policy(path):
     """每次开始前读取一次；缺少配置用默认值，坏配置不能悄悄回退。"""
     path = Path(path)
     if not path.exists():
-        return QualityPolicy()
+        # 缺文件不会报错，日志留下“用的是默认值”，否则口径变化无从追溯。
+        policy = QualityPolicy()
+        event(logger, logging.INFO, "采集完整性配置缺失，使用默认值", path=str(path),
+              warning_floor_s=policy.warning_floor_s, failure_floor_s=policy.failure_floor_s)
+        return policy
     try:
-        return QualityPolicy(**json.loads(path.read_text(encoding="utf-8")))
+        policy = QualityPolicy(**json.loads(path.read_text(encoding="utf-8")))
     except (TypeError, ValueError) as error:
         raise ValueError(f"采集完整性配置无效：{error}") from error
+    event(logger, logging.INFO, "采集完整性配置已加载", path=str(path),
+          warning_floor_s=policy.warning_floor_s, failure_floor_s=policy.failure_floor_s,
+          warning_multiplier=policy.warning_multiplier, failure_multiplier=policy.failure_multiplier)
+    return policy
 
 
 class IntegrityMonitor:

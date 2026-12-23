@@ -7,12 +7,18 @@ No file I/O or changes to the display baseline occur here.
 
 from dataclasses import asdict, dataclass
 import json
+import logging
 import math
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 
 import numpy as np
+
+from .diagnostics import event
+
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -45,11 +51,19 @@ class TrialBaselinePolicy:
 def load_trial_baseline_policy(path):
     path = Path(path)
     if not path.exists():
-        return TrialBaselinePolicy()
+        # 缺文件不会报错，日志留下“用的是默认值”，否则口径变化无从追溯。
+        policy = TrialBaselinePolicy()
+        event(logger, logging.INFO, "逐条基线配置缺失，使用默认值", path=str(path),
+              duration_s=policy.duration_s, min_samples=policy.min_samples)
+        return policy
     try:
-        return TrialBaselinePolicy(**json.loads(path.read_text(encoding="utf-8")))
+        policy = TrialBaselinePolicy(**json.loads(path.read_text(encoding="utf-8")))
     except (TypeError, ValueError) as error:
         raise ValueError(f"逐条基线配置无效：{error}") from error
+    event(logger, logging.INFO, "逐条基线配置已加载", path=str(path),
+          duration_s=policy.duration_s, min_samples=policy.min_samples,
+          max_spread_counts=policy.max_spread_counts, max_drift_counts=policy.max_drift_counts)
+    return policy
 
 
 def validate_reference(blocks, calibration):

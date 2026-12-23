@@ -1,0 +1,17 @@
+{
+  "onset_counts": 20.0,
+  "min_contact_frames": 3,
+  "saturation_floor": 5.0,
+  "rounds": 3,
+  "round_gap_frames": 30,
+  "round_max_frames": 600,
+  "hold_tol_counts": 10.0,
+  "hold_ratio": 0.15,
+  "plateau_frames": 12,
+  "glancing_frames": 5,
+  "coverage_ratio": 0.6,
+  "repeat_cv_pct": 5.0,
+  "r_ref_mode": "fixed",
+  "r_ref_quantile": 95.0,
+  "r_ref_min_points": 5
+}

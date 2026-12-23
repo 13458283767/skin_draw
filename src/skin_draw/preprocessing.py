@@ -102,6 +102,8 @@ class BaselineTracker:
         self.last_issue = ""      # 最近一次拒绝原因，空串表示没有待处理问题
         self.last_warning = ""    # 不阻断但需要提醒的情况（如重新贴附后基线跳变）
         self.blocked = False      # 连续被拒达到上限，需要人工确认后重置
+        self.attempts = 0         # 已评估的批次号，用于离线导出去重
+        self.last_batch = None    # 最近一批样本与判定，供导出诊断（不参与计算）
         self._calib = []
 
     def update(self, value):
@@ -115,8 +117,18 @@ class BaselineTracker:
         self._calib.append(value)
         if len(self._calib) < self.calib_n:
             return None
+        values = np.asarray(self._calib, dtype=float)
         baseline, issue = self._evaluate()
         self._calib.clear()
+        self.attempts += 1
+        # 成功与拒绝的批次都保留：被拒的那一批才是调阈值时最需要看的样本。
+        self.last_batch = {
+            "attempt": self.attempts,
+            "status": "fixed" if baseline is not None else "rejected",
+            "issue": issue,
+            "values": values,
+            "median": float(baseline) if baseline is not None else float(np.median(values)),
+        }
         if baseline is None:
             self.rejections += 1
             self.last_issue = issue
@@ -168,6 +180,8 @@ class BaselineTracker:
         self.previous = (self.baseline or self.previous) if (keep_reference and not self.blocked) else None
         self.baseline = None
         self._calib = []
+        self.attempts = 0
+        self.last_batch = None
         self.rejections = 0
         self.last_issue = ""
         self.last_warning = ""
@@ -335,6 +349,21 @@ class BlockPreprocessor:
         result.flags.writeable = False
         return result
 
+    def baseline_export(self):
+        """Latest per-point calibration batch: (row, col, values, median, attempt, status, filtered)."""
+        points = []
+        for row in range(self.shape[0]):
+            for col in range(self.shape[1]):
+                if not self.valid[row, col]:
+                    continue
+                tracker = self.trackers[row][col]
+                batch = tracker.last_batch
+                if batch is None:
+                    continue
+                points.append((row, col, batch["values"], batch["median"],
+                               batch["attempt"], batch["status"], self.filter_enabled))
+        return points
+
     def set_direction(self, direction):
         if direction not in DIRECTIONS:
             raise ValueError("受压方向必须为 drop 或 rise")
@@ -351,6 +380,16 @@ class BlockPreprocessor:
         if norm not in NORM_MODES:
             raise ValueError("归一化模式必须为 none/A/B")
         self.norm = norm
+
+    def set_r_ref(self, value):
+        """按量程覆盖归一化参考值；只改 norm="B" 的缩放，不动基线与滤波。
+
+        调用方需自行重算输出（``recompose``），否则画面仍停在旧缩放比例上。
+        """
+        value = float(value)
+        if not np.isfinite(value) or value <= 0:
+            raise ValueError("归一化参考值必须为有限正数")
+        self.r_ref = value
 
     def reset(self, keep_reference=False):
         self.frames = 0

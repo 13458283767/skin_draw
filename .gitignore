@@ -8,5 +8,7 @@ dist/
 artifacts/
 logs/
 dataset/
+sensor_test/data/
+sensor_test/outputs/
 startup-error.log
 .workbuddy/

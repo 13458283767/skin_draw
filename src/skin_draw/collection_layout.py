@@ -164,6 +164,49 @@ class CollectionLayoutStore:
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError(f"采集布局加载失败：{error}") from error
 
+    def list_versions(self):
+        """列出目录内所有版本号，按数字升序（v10 在 v9 之后）。"""
+        versions = []
+        for path in self.directory.glob("skin_layout_v*.json"):
+            match = re.fullmatch(r"skin_layout_v([1-9][0-9]*)\.json", path.name)
+            if match:
+                versions.append((int(match.group(1)), path.stem))
+        return tuple(layout_id for _, layout_id in sorted(versions))
+
+    def load_version(self, layout_id):
+        """按版本号读取指定布局；不要求它是当前 active 版本。"""
+        if not isinstance(layout_id, str) or not re.fullmatch(r"skin_layout_v[1-9][0-9]*", layout_id):
+            raise ValueError("采集布局版本号无效")
+        path = self.directory / f"{layout_id}.json"
+        if not path.exists():
+            raise ValueError(f"本地没有布局版本 {layout_id}")
+        try:
+            layout = CollectionLayout.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, ValueError) as error:
+            raise ValueError(f"加载布局 {layout_id} 失败：{error}") from error
+        if layout.layout_id != layout_id:
+            raise ValueError(f"布局文件名与内部编号不一致：{layout_id}")
+        return layout
+
+    def set_active(self, layout_id):
+        """把指定版本写为 active.json；下次启动直接使用它。"""
+        layout = self.load_version(layout_id)
+        self.directory.mkdir(parents=True, exist_ok=True)
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self.directory,
+                                             prefix="active.", suffix=".tmp", delete=False) as stream:
+                json.dump({"layout_id": layout.layout_id}, stream)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+                temporary = Path(stream.name)
+            os.replace(temporary, self.directory / "active.json")
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return layout
+
     def save(self, specs, masks: SensorMasks, *, previous=None, placement_mode="grid"):
         specs = tuple(specs)
         if not specs:
